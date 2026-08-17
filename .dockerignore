@@ -1,0 +1,27 @@
+# Keep the Docker build context clean.
+#
+# A stale *.egg-info (left by a host `pip install -e`) copied into the context
+# makes setuptools' PEP 517 build emit an empty `UNKNOWN-0.0.0` wheel instead of
+# `nclt_tools`, which breaks `import nclt_tools` inside the ros image. Excluding
+# build artifacts here is the root-cause fix; it also trims the context.
+
+# Python build / cache artifacts
+**/*.egg-info
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/build
+**/dist
+.pytest_cache
+
+# Local environments / VCS
+.venv
+.git
+.gitignore
+
+# Large or runtime-only directories (mounted at run time, never built into the
+# image — the Dockerfile only COPYs src/).
+data
+bags
+context
+docs

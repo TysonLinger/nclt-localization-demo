@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nclt_tools"
+version = "0.1.0"
+description = "NCLT dataset readers and ROS2 bag converter"
+requires-python = ">=3.8"
+dependencies = [
+    "numpy",
+    "rosbags>=0.9.0",
+]
+
+[project.scripts]
+nclt-convert = "nclt_tools.bag_converter:main"
+
+# Explicit (flat layout): the package is the nclt_tools/ dir beside this file.
+# Explicit beats find-based auto-discovery, which can misfire in isolated PEP
+# 517 builds and produce an empty UNKNOWN wheel.
+[tool.setuptools]
+packages = ["nclt_tools"]

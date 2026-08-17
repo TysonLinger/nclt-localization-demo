@@ -1,0 +1,117 @@
+# Custom 2D EKF configuration (nclt_localization custom_ekf_node).
+#
+# This is the SEPARATE, purpose-built filter — the robot_localization baseline
+# (ekf.yaml) is untouched. State: [x, y, psi, v, b_gyro]. See
+# src/nclt_tools/nclt_tools/ekf2d.py for the model and
+# docs/notes/heading-estimation-and-imu-bias.md for why this exists.
+#
+# What it fixes vs. the baseline, by construction (not by tuning):
+#   * b_gyro is an explicit state — the ~-145 deg/hr gyro bias is ESTIMATED and
+#     subtracted, made observable through GPS-over-motion plus the weak yaw
+#     anchor, instead of being masked by the magnetometer.
+#   * No lateral-velocity state — the nonholonomic constraint is in the motion
+#     model, so there is no vy to run away during GPS outages.
+#   * A transparent chi-square gate per measurement, plus a re-anchor escape so
+#     a drifted prediction cannot permanently lock out good GPS (the lockout
+#     failure mode seen on the 64-72 min degraded-RTK stretch).
+
+custom_ekf_node:
+  ros__parameters:
+
+    # ── Frames / TF ──────────────────────────────────────────────────────────
+    odom_frame: odom
+    base_link_frame: base_link
+    publish_tf: true
+
+    # ── Process noise (PSDs, units^2 per second; scaled by dt internally) ─────
+    # x/y small: the unicycle model integrates position well between fixes.
+    q_xy: 0.01
+    # psi model noise beyond the gyro term (the gyro rate noise is added
+    # separately via sigma_gyro); keep small so the gyro carries heading.
+    q_psi: 1.0e-5
+    # v is the largest: forward speed genuinely changes (accel) and is only
+    # weakly modelled between wheel updates.
+    q_v: 1.0
+    # b_gyro is the STIFFEST state: the bias is near-constant, and giving it
+    # freedom is dangerous. GPS-over-motion couples position error into psi and
+    # b_gyro (that coupling is what makes the bias observable), but at low speed
+    # the GPS heading-of-motion is noisy; if b_gyro is loose, that noise drives
+    # a positive-feedback runaway (first tuning pass: b_gyro blew to -2700 deg/hr
+    # the moment the robot started moving). Keep q_b tiny so the bias can only
+    # creep: over the 96-min session this admits ~150 deg/hr of total wander,
+    # but only ~2 deg/hr per second — far too slow to run away.
+    q_b: 1.0e-10
+    # Gyro rate-noise std (rad/s); enters psi as (dt*sigma_gyro)^2.
+    sigma_gyro: 0.01
+
+    # ── Chi-square gates (Mahalanobis^2) ─────────────────────────────────────
+    # Gates must be LOOSE: they only need to catch GROSS outliers, because the
+    # re-anchor (below) — not a tight gate — handles the "good fix that looks
+    # bad because the prediction drifted" case. A tight gate re-creates the
+    # same lockout failure mode: it rejects good GPS after a little dead-reckoning
+    # drift, position runs away, and the position<->heading cross-covariance
+    # then spins yaw (observed on the first tuning pass with gate_gps=13.8).
+    #
+    # gate_gps = 225 == the baseline's proven Mahalanobis-DISTANCE threshold of
+    # 15, squared (our gate compares squared distance). It passes normal 1-3
+    # sigma fixes and rejects the 90-140 m RTK glitches (18-100 sigma); the
+    # re-anchor catches any lockout the baseline's identical gate suffered.
+    gate_gps: 225.0
+    # Wheel speed is reliable; only reject absurd encoder spikes.
+    gate_speed: 25.0
+    # Yaw anchor effectively UNGATED (like the baseline, which fused /imu/yaw at
+    # its honest 0.04 rad^2 variance with no rejection). A scalar yaw gate hits
+    # the same wall as the GPS gate — it cannot tell "psi drifted, mag is right"
+    # from "mag excursion, psi is right" — and gating it locks out the very
+    # correction needed to recover from heading drift. The weak, decimated,
+    # declination-corrected anchor limits its own influence; let it always pull.
+    gate_yaw: 1.0e9
+
+    # ── Anti-lockout (re-anchor) ─────────────────────────────────────────────
+    # If GPS is gate-rejected continuously for longer than reanchor_timeout,
+    # treat the PREDICTION (not the fix) as suspect: inflate the position
+    # covariance to reopen the gate and let the next fix re-localize us.
+    # Conservative timeout so a brief glitch cluster does not trip it. On
+    # re-anchor the position covariance is RESET (decorrelated) to this
+    # moderate variance — (10 m)^2 — not inflated additively by a huge amount;
+    # the old 1e4 additive inflation made P ill-conditioned and indefinite,
+    # which blew the gate/gain up into multi-km position jumps.
+    reanchor_timeout: 5.0
+    reanchor_position_var: 100.0
+
+    # ── Initial covariances ──────────────────────────────────────────────────
+    # x/y ~ (5 m)^2: first GPS lands near origin (navsat anchors to it) and
+    #   refines this quickly.
+    # psi ~ (11 deg)^2 = 0.04: trust the declination-corrected mag init to its
+    #   own ~11.5 deg uncertainty. The old (26 deg)^2 let GPS yank heading hard
+    #   before the anchor settled, seeding the runaway.
+    # b_gyro ~ (0.0016 rad/s)^2 = 2.5e-6: covers the true -0.0007 rad/s
+    #   (-145 deg/hr) with ~2x margin but NOT the 0.01 rad/s of slack that let
+    #   GPS noise whip the bias. The bias is refined slowly from this tight
+    #   prior instead of being free to chase the measurement-of-the-moment.
+    init_var_xy: 25.0
+    init_var_psi: 0.04
+    init_var_v: 1.0
+    init_var_b: 2.5e-6
+
+    # ── Fallback measurement variances (used only if a message carries none) ─
+    # Normally R comes from the message: GPS from navsat's mode-scaled
+    # covariance, yaw = 0.04 rad^2 set by the converter, wheel from its cov.
+    default_yaw_var: 0.04
+    default_speed_var: 0.05
+    default_gps_var: 1.0
+
+    # Floor on the GPS position variance (m^2). The converter's mode-3 RTK
+    # covariance (0.04 m^2) is so tight that fusing it repeatedly collapses the
+    # position covariance until floating-point noise makes it go NEGATIVE
+    # (non-PSD P -> corrupted gain -> the multi-km dead-reckon spikes seen in
+    # run 1). Flooring at (0.5 m)^2 keeps P positive-definite with negligible
+    # accuracy cost — RTK at 0.5 m is still far tighter than the ~12 m ATE.
+    min_gps_var: 0.25
+
+    # Skip a predict across a gap larger than this (treat as a discontinuity).
+    max_predict_dt: 1.0
+
+    # Per-GPS-update state log (b_gyro trajectory + gate stats) for the
+    # baseline comparison. Empty string disables it.
+    state_log_csv: /figures/custom_ekf_state.csv

@@ -1,0 +1,6 @@
+# Host-side venv for evaluation/figure scripts and unit tests.
+# ROS2 itself runs inside Docker — this is only for scripts/*.py and tests/.
+numpy
+matplotlib
+pytest
+-e src/nclt_tools

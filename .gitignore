@@ -1,4 +1,20 @@
-# Byte-compiled / optimized / DLL files
+# ── Project-specific ───────────────────────────────────────────────────────
+data/
+bags/
+*.bag
+
+# Local-only planning docs / IDE state
+.vscode/
+
+# Pipeline outputs (regenerable via scripts/evaluate.py, generate_figures.py)
+docs/figures/*.csv
+
+# ROS2 / colcon build artifacts
+install/
+log/
+.colcon_install_layout
+
+# ── Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
 *$py.class

@@ -1,0 +1,48 @@
+# navsat_transform_node configuration for NCLT dataset.
+#
+# Converts GPS lat/lon (NavSatFix) to local x/y odometry that the EKF can fuse.
+#
+# Data flow:
+#   /gps/fix            → navsat_transform_node → /odometry/gps → EKF (odom0)
+#   /odometry/filtered  ↗ (provides yaw to orient the UTM→odom transform)
+#
+# Important behavioral note: the UTM→odom transform is computed ONCE, when
+# the node first has both a GPS fix and an odometry message. Every subsequent
+# fix is projected through that same fixed transform — later EKF yaw drift
+# CANNOT distort the projection. The per-fix NavSatFix position_covariance is
+# copied (rotated into the world frame) into /odometry/gps, so the converter's
+# mode-scaled covariance reaches the EKF.
+
+navsat_transform_node:
+  ros__parameters:
+
+    # Output rate for /odometry/gps
+    frequency: 10.0
+
+    # Only used when heading comes from the IMU topic (use_odometry_yaw=false).
+    # With use_odometry_yaw=true this parameter is inert.
+    magnetic_declination_radians: 0.0
+
+    # yaw_offset: angle between IMU x-axis and true East (ENU x).
+    # Our IMU is aligned with base_link (FLU), and we've converted to ENU,
+    # so no additional offset is needed.
+    yaw_offset: 0.0
+
+    # Ignore GPS altitude; fuse only x/y. Mode-2 fixes carry no valid altitude.
+    zero_altitude: true
+
+    # Publish the utm→odom static transform (useful for rviz2 context).
+    broadcast_utm_transform: true
+    broadcast_utm_transform_as_parent_frame: false
+
+    # Orient the (one-time) UTM→odom transform from the EKF yaw at
+    # initialization rather than the GPS track angle or the magnetometer.
+    # The EKF now has a weak absolute heading source (the /imu/yaw anchor, see
+    # ekf.yaml imu1), so its yaw converges to the true heading and this one-time
+    # orientation is consistent rather than offset by the unknown initial
+    # heading. Any small residual constant rotation is still recovered by the
+    # robust SE(2) alignment in scripts/evaluate.py.
+    use_odometry_yaw: true
+
+    # Auto-detect datum from first valid GPS fix (no hard-coded origin needed).
+    wait_for_datum: false

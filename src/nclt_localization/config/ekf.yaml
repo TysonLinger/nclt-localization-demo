@@ -1,0 +1,177 @@
+# robot_localization EKF configuration for NCLT dataset replay.
+#
+# Sensor fusion strategy:
+#   IMU yaw rate → /imu/data (gyro, ~48 Hz). Carries heading between anchors.
+#   IMU yaw abs  → /imu/yaw (~1 Hz, declination-corrected magnetometer). A weak
+#                  absolute heading anchor — see imu1 notes.
+#   Wheels → forward velocity vx + lateral velocity vy = 0 (nonholonomic
+#            constraint: a differential-drive platform cannot move sideways).
+#   GPS    → x/y position (via navsat_transform_node → /odometry/gps).
+#
+# Heading observability (revised after diagnosing a large gyro-only heading
+# tracking error): the original design
+# fused gyro yaw RATE only and assumed GPS position would make absolute yaw
+# observable through the velocity-rotation coupling. In practice it did not —
+# heading RMSE was 89°, because (a) the EKF yaw initialized to 0 while the robot
+# faced ~91°, an offset GPS never removed, and (b) the gyro drifts at ~-145°/hr
+# with no bias state to absorb it. The decoupled yaw then steered dead-reckoning
+# the wrong way, producing the 766 m divergence spikes. The fix re-introduces a
+# WEAK absolute yaw anchor (imu1): gyro carries short-term, the 1 Hz
+# declination-corrected magnetometer slowly anchors absolute heading. Both are
+# needed — gyro alone drifts, magnetometer alone is noisy (σ≈11.5°, excursions
+# to ~93°). See scripts/audit_sensors.py and
+# docs/notes/heading-estimation-and-imu-bias.md.
+#
+# Note: with use_odometry_yaw=true, navsat_transform orients the odom frame
+# from the EKF yaw at initialization (once). With imu1 anchoring yaw to the true
+# heading, that one-time orientation is now consistent; any residual constant
+# offset is still recovered by the (robust) SE(2) alignment in evaluate.py.
+#
+# State vector (15 elements):
+#   [x, y, z, roll, pitch, yaw, vx, vy, vz, vroll, vpitch, vyaw, ax, ay, az]
+
+ekf_filter_node:
+  ros__parameters:
+
+    # ── Output rate and timing ────────────────────────────────────────────────
+    frequency: 50.0
+    sensor_timeout: 0.1
+    two_d_mode: true        # flat-ground robot; constrains z=0 and prevents altitude drift
+    transform_time_offset: 0.0
+    transform_timeout: 0.0
+    print_diagnostics: true
+    debug: false
+
+    # ── Frame IDs ─────────────────────────────────────────────────────────────
+    map_frame: map
+    odom_frame: odom
+    base_link_frame: base_link
+    world_frame: odom       # EKF maintains odom→base_link; no map frame needed
+
+    # ── TF publishing ─────────────────────────────────────────────────────────
+    publish_tf: true
+    publish_acceleration: false
+
+    # ── IMU: /imu/data (sensor_msgs/Imu) ─────────────────────────────────────
+    # Config vector: [x,y,z, roll,pitch,yaw, vx,vy,vz, vroll,vpitch,vyaw, ax,ay,az]
+    # Fuse: yaw rate (index 11) ONLY.
+    # The message's absolute orientation is the Microstrain's
+    # magnetometer-referenced heading: it carries an uncorrected magnetic
+    # declination bias (~-7°, matching the previously observed constant heading
+    # error) and swings up to ~120° near buildings/vehicles. Fusing it at 48 Hz
+    # pinned the EKF heading to the raw magnetometer and rotated the velocity
+    # integration between GPS fixes. Heading is instead carried by the gyro and
+    # made observable through GPS position (see file header).
+    # Roll/pitch are not fused: two_d_mode already constrains them.
+    # Not fusing ax: wheel odometry already provides vx; double-integrating
+    # accelerometer noise adds drift without adding information.
+    imu0: /imu/data
+    imu0_config: [false, false, false,
+                  false, false, false,
+                  false, false, false,
+                  false, false, true,
+                  false, false, false]
+    imu0_differential: false
+    imu0_relative: false
+    imu0_queue_size: 5
+
+    # ── IMU absolute yaw anchor: /imu/yaw (sensor_msgs/Imu, ~1 Hz) ────────────
+    # Fuse: absolute yaw (index 5) ONLY. This stream is the declination-
+    # corrected magnetometer heading, decimated to ~1 Hz by the converter and
+    # carrying an honest 0.04 rad² (≈11.5°) variance. It exists to make yaw
+    # observable: the gyro (imu0) integrates yaw RATE with no absolute reference
+    # and drifts at ~-145°/hr, and it cannot know the true initial heading. The
+    # low rate + honest variance keep the noisy magnetometer from dominating
+    # (fusing it at 48 Hz previously pinned heading to the raw magnetometer);
+    # at ~1 Hz it just slowly anchors the gyro-carried heading.
+    imu1: /imu/yaw
+    imu1_config: [false, false, false,
+                  false, false, true,
+                  false, false, false,
+                  false, false, false,
+                  false, false, false]
+    imu1_differential: false
+    imu1_relative: false
+    imu1_queue_size: 5
+
+    # ── Wheel odometry: /odom/wheels (geometry_msgs/TwistWithCovarianceStamped) ──
+    # Fuse: vx (forward speed from encoder average) AND vy (published as an
+    # explicit 0.0 — the nonholonomic constraint). Without the vy
+    # pseudo-measurement, lateral velocity is a completely unobserved state:
+    # during GPS outages cross-covariances can push it arbitrarily large and
+    # nothing pulls it back, letting position run away orders of magnitude
+    # faster than the platform can physically move.
+    twist0: /odom/wheels
+    twist0_config: [false, false, false,
+                    false, false, false,
+                    true,  true,  false,
+                    false, false, false,
+                    false, false, false]
+    twist0_differential: false
+    twist0_queue_size: 3
+
+    # ── GPS position: /odometry/gps (nav_msgs/Odometry from navsat_transform) ─
+    # Fuse: x, y position only (GPS altitude is noisy; z from wheel/IMU)
+    odom0: /odometry/gps
+    odom0_config: [true,  true,  false,
+                   false, false, false,
+                   false, false, false,
+                   false, false, false,
+                   false, false, false]
+    odom0_differential: false
+    odom0_relative: false
+    odom0_queue_size: 2
+    # Reject GPS measurements whose Mahalanobis distance from the EKF prediction
+    # exceeds this threshold. robot_localization ROS2 uses the _pose_ infix for
+    # odometry inputs — odom0_rejection_threshold is silently ignored in ROS2.
+    #
+    # History: this gate's lockout failure mode appeared when the prediction was
+    # biased (by as much as ~91° wrong yaw, in an earlier gyro-only configuration)
+    # — it then rejected the CORRECT GPS, drift
+    # continued, σ ramped to hundreds of metres, and a yaw transient became a
+    # 766 m excursion. So it was disabled while the yaw bug was live. With the
+    # /imu/yaw anchor the prediction is now trustworthy (heading RMSE ~16°, σ_x
+    # ~1 m), and the failure flips the other way: with NO gate, genuinely bad RTK
+    # fixes (90–140 m off, in the 50–65 min degraded stretch — beyond what the
+    # converter's fix-to-fix velocity gate can catch) are accepted and yank the
+    # EKF (scripts/classify_spikes.py: all top spikes GPS-DRIVEN).
+    #
+    # 15 is a Mahalanobis backstop: a 90–140 m off fix is 18–100σ out and gets
+    # rejected; normal fixes sit at 1–3σ and pass. A good prediction rejecting a
+    # bad fix stays good, so the lockout cannot re-arm here. Converter-side
+    # screening (velocity gate, mode-scaled covariance) remains the first line.
+    # Loosen toward 20 if any good-fix rejection appears during fast maneuvers.
+    odom0_pose_rejection_threshold: 15.0
+
+    # Scale process noise with velocity so covariance does not grow while the
+    # robot is stationary (long stationary periods otherwise loosen the gate
+    # and inflate dead-reckoning uncertainty for no physical reason).
+    dynamic_process_noise_covariance: true
+
+    # ── Process noise covariance (15×15, row-major, conservative start) ───────
+    # Diagonal reflects how much each state can drift between updates
+    # (continuous-time: variance per second, scaled by dt internally).
+    # Yaw (index 5,5) is 0.02 rad²/s: low enough that the gyro carries heading
+    # between the ~1 Hz absolute anchors, but high enough that the anchor (and
+    # GPS, via cross-covariance) can actually steer yaw against the strong gyro
+    # drift (~-145°/hr). The original 0.005 was tuned for a gyro-only filter to
+    # resist the raw 48 Hz magnetometer; with the magnetometer now decimated and
+    # honestly weighted, the filter no longer needs to distrust it that hard.
+    # Order: x, y, z, roll, pitch, yaw, vx, vy, vz, vroll, vpitch, vyaw, ax, ay, az
+    process_noise_covariance: [
+      0.05,  0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,
+      0.0,   0.05,  0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,
+      0.0,   0.0,   0.06,  0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,
+      0.0,   0.0,   0.0,   0.03,  0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,
+      0.0,   0.0,   0.0,   0.0,   0.03,  0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,
+      0.0,   0.0,   0.0,   0.0,   0.0,   0.02,  0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,
+      0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.025, 0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,
+      0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.025, 0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,
+      0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.04,  0.0,   0.0,   0.0,   0.0,   0.0,   0.0,
+      0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.01,  0.0,   0.0,   0.0,   0.0,   0.0,
+      0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.01,  0.0,   0.0,   0.0,   0.0,
+      0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.02,  0.0,   0.0,   0.0,
+      0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.01,  0.0,   0.0,
+      0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.01,  0.0,
+      0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.015
+    ]

@@ -1,0 +1,43 @@
+services:
+
+  # ── tools: Pure-Python bag converter ──────────────────────────────────────
+  # Converts NCLT CSV/binary files to a ROS2 bag.
+  # No ROS2 runtime needed.
+  #
+  # Usage:
+  #   docker compose run --rm tools nclt-convert \
+  #     --session /data/2012-01-08 \
+  #     --output  /bags/2012-01-08
+  tools:
+    build:
+      context: .
+      target: tools
+    volumes:
+      - ./data:/data:ro
+      - ./bags:/bags
+    working_dir: /workspace
+
+  # ── ros: Full ROS2 Humble environment ─────────────────────────────────────
+  # Runs the EKF localization pipeline against a pre-converted ROS2 bag.
+  #
+  # Usage (localization pipeline):
+  #   docker compose run --rm ros \
+  #     ros2 launch nclt_localization replay.launch.py \
+  #       bag_path:=/bags/2012-01-08
+  #
+  # Usage (bag info):
+  #   docker compose run --rm ros ros2 bag info /bags/2012-01-08
+  ros:
+    build:
+      context: .
+      target: ros
+    volumes:
+      - ./data:/data:ro
+      - ./bags:/bags
+      - ./docs/figures:/figures
+      - ./scripts:/workspace/scripts:ro
+    working_dir: /workspace
+    environment:
+      - ROS_DOMAIN_ID=0
+    # Allow rviz2 / visualization tools to connect to the host display
+    network_mode: host
